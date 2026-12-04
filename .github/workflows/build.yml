@@ -1,0 +1,40 @@
+name: Compilar Chaveiro
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar PlatformIO e esptool
+        run: pip install -U platformio esptool==4.8.1
+
+      - name: Compilar firmware
+        run: pio run
+
+      - name: Gerar arquivos .bin (USB completo e OTA)
+        run: |
+          mkdir -p build_out
+          BOOT_APP0=$(find ~/.platformio/packages -name "boot_app0.bin" | head -n 1)
+          python -m esptool --chip esp32c3 merge_bin \
+            -o build_out/chaveiro_dela_USB_0x0.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
+            0x0 .pio/build/esp32c3/bootloader.bin \
+            0x8000 .pio/build/esp32c3/partitions.bin \
+            0xe000 "$BOOT_APP0" \
+            0x10000 .pio/build/esp32c3/firmware.bin
+          cp .pio/build/esp32c3/firmware.bin build_out/chaveiro_dela_OTA.bin
+
+      - name: Disponibilizar arquivos para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-chaveiro-dela
+          path: build_out/*.bin
