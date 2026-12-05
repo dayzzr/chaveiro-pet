@@ -29,9 +29,9 @@
 const char* COUPLE_TOKEN = "CASAL_CHAVEIRO_9482";
 const char* MQTT_BROKER  = "broker.emqx.io";
 const int   MQTT_PORT    = 1883;
-const char* TOPIC_RX     = "casal/CHAVEIRO_9482/para_ele";
-const char* TOPIC_TX     = "casal/CHAVEIRO_9482/para_ela";
-const char* MY_DEVICE_ID = "DELE";
+const char* TOPIC_RX     = "casal/CHAVEIRO_9482/para_ela";
+const char* TOPIC_TX     = "casal/CHAVEIRO_9482/para_ele";
+const char* MY_DEVICE_ID = "DELA";
 
 const char* LOVE_MSGS[] = {
   "Saudade <3", "Te amo!", "Bebe agua!", "Vem ca <3", "Pensei em vc", "Me da um bjo"
@@ -58,7 +58,7 @@ const char* DEFAULT_NOTES[] = {
 const int NUM_DEFAULT_NOTES = 15;
 
 const char* ORACLE_ANSWERS[] = {
-  "Com certeza sim!", "Sem duvida nenhuma!", "Ela ta pensando em vc",
+  "Com certeza sim!", "Sem duvida nenhuma!", "Ele ta pensando em vc",
   "Vai dar super certo!", "Sinais dizem que SIM", "Confia no coracao <3",
   "Talvez mais tarde...", "Pergunta de novo!", "Manda um beijo antes",
   "Hoje e dia de sorte", "Melhor esperar pouco", "Aposta que sim!"
@@ -112,7 +112,7 @@ enum Mood {
 };
 
 struct PetData {
-  int fome=85, carinho=85, xp=0, level=1, eyeColor=0, accessory=0;
+  int fome=85, carinho=85, xp=0, level=1, eyeColor=1, accessory=0;
   int highScore=0, sleepSec=60, sleepStyle=0;
   String name="Mochi", startDate="";
 };
@@ -193,49 +193,7 @@ String jsonEsc(const String& s) {
   return o;
 }
 
-// ---- Tempo real e easing (animacao independente da taxa de quadros) ----
-#define FRAME_MS 33                 // alvo ~30 fps
-float gDt = 0.033f;                 // segundos desde o quadro anterior (limitado a 1..100 ms)
-static inline float easeOut(float t)   { t = fminf(1.0f, fmaxf(0.0f, t)); float u = 1.0f - t; return 1.0f - u*u*u; }
-static inline float easeInOut(float t) { t = fminf(1.0f, fmaxf(0.0f, t)); return t*t*(3.0f - 2.0f*t); }
-static inline float easeOutBack(float t) {          // sobe passando um pouco e assenta (efeito mola)
-  t = fminf(1.0f, fmaxf(0.0f, t)); const float c1 = 1.70158f, c3 = c1 + 1.0f; float u = t - 1.0f;
-  return 1.0f + c3*u*u*u + c1*u*u;
-}
-static inline float smoothK(float rate) { return 1.0f - expf(-rate * gDt); }   // suavizacao exponencial
-
-// ---- Envio otimizado ao display ----
-// So transmite por SPI as faixas de linhas que mudaram desde o quadro anterior.
-// Tela parada = 0 bytes enviados. Refresh completo a cada 20 s para limpar qualquer ruido.
-uint16_t* prevFrame = nullptr;
-void pushCanvas() {
-  uint16_t* cur = canvas->getBuffer();
-  static uint32_t lastFull = 0;
-  uint32_t t = millis();
-  if (!prevFrame || t - lastFull > 20000UL) {
-    lastFull = t;
-    tft.drawRGBBitmap(0, 0, cur, 128, 128);
-    if (prevFrame) memcpy(prevFrame, cur, 128 * 128 * 2);
-    return;
-  }
-  int y = 0;
-  tft.startWrite();
-  while (y < 128) {
-    while (y < 128 && memcmp(cur + y * 128, prevFrame + y * 128, 256) == 0) y++;
-    if (y >= 128) break;
-    int y0 = y, last = y;
-    while (y < 128 && (y - last) < 4) {            // junta faixas separadas por menos de 4 linhas iguais
-      if (memcmp(cur + y * 128, prevFrame + y * 128, 256) != 0) last = y;
-      y++;
-    }
-    int h = last - y0 + 1;
-    tft.setAddrWindow(0, y0, 128, h);
-    tft.writePixels(cur + y0 * 128, 128 * h);
-    memcpy(prevFrame + y0 * 128, cur + y0 * 128, 256 * h);
-    y = last + 1;
-  }
-  tft.endWrite();
-}
+void pushCanvas() { tft.drawRGBBitmap(0, 0, canvas->getBuffer(), 128, 128); }
 
 void drawCenter(const String& txt, int y, uint16_t col, int sz=1) {
   String cl = stripAccents(txt);
@@ -411,7 +369,7 @@ void loadSettings() {
     pet.carinho    = prefs.getInt("carinho", 85);
     pet.xp         = prefs.getInt("xp", 0);
     pet.level      = prefs.getInt("lvl", 1);
-    pet.eyeColor   = constrain(prefs.getInt("color", 0), 0, 5);
+    pet.eyeColor   = constrain(prefs.getInt("color", 1), 0, 5);
     pet.accessory  = constrain(prefs.getInt("acc", 0), 0, 5);
     pet.highScore  = prefs.getInt("hscore", 0);
     pet.sleepSec   = constrain(prefs.getInt("sleep", 60), 20, 600);
@@ -428,7 +386,7 @@ void loadSettings() {
     prefs.begin("pet_v2", true);
     pet.fome      = prefs.getInt("fome", 85);
     pet.carinho   = prefs.getInt("carinho", 85);
-    pet.eyeColor  = constrain(prefs.getInt("color", 0), 0, 5);
+    pet.eyeColor  = constrain(prefs.getInt("color", 1), 0, 5);
     pet.highScore = prefs.getInt("hscore", 0);
     pet.name      = prefs.getString("name", "Mochi");
     pet.startDate = prefs.getString("sdate", "");
@@ -495,20 +453,16 @@ void drawAccessory(int acc, int by) {
 }
 
 void drawNightStars() {
-  static uint32_t lastChk = 0; static bool night = false;
-  uint32_t n = millis();
-  if (lastChk == 0 || n - lastChk > 5000) {
-    lastChk = n;
-    struct tm ti;
-    night = getLocalTime(&ti, 0) && ti.tm_year > 120 && (ti.tm_hour >= 20 || ti.tm_hour < 6);
+  struct tm ti;
+  if (!getLocalTime(&ti, 0) || ti.tm_year <= 120) return;
+  if (ti.tm_hour >= 20 || ti.tm_hour < 6) {
+    bool tw = ((millis()/450)%2 == 0);
+    canvas->drawPixel(10,26,tw?C_GOLD:C_DGRAY);
+    canvas->drawPixel(118,30,tw?C_DGRAY:C_WHITE);
+    canvas->drawPixel(64,21,tw?C_WHITE:C_GOLD);
+    canvas->drawPixel(14,115,C_DGRAY);
+    canvas->drawPixel(115,112,C_DGRAY);
   }
-  if (!night) return;
-  bool tw = ((n/450)%2 == 0);
-  canvas->drawPixel(10,26,tw?C_GOLD:C_DGRAY);
-  canvas->drawPixel(118,30,tw?C_DGRAY:C_WHITE);
-  canvas->drawPixel(64,21,tw?C_WHITE:C_GOLD);
-  canvas->drawPixel(14,115,C_DGRAY);
-  canvas->drawPixel(115,112,C_DGRAY);
 }
 
 void drawTopHUD() {
@@ -552,7 +506,7 @@ void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float g
 
   int px = cx + (int)(gx * 0.5f), py = cy + (int)(gy * 0.35f) + 1;
   if (heartPupil) {
-    int hr = 5 + (int)lroundf(2.0f * (0.5f + 0.5f * sinf(millis() / 140.0f)));
+    int hr = ((millis()/200)%2==0) ? 5 : 6;
     drawHeart(px, py-1, hr, C_HEART);
     canvas->fillCircle(px-3, py-4, 2, C_WHITE);
   } else {
@@ -624,249 +578,141 @@ void drawMouth(int style, int by) {
   }
 }
 
-// Piscada em tempo real: fecha 90 ms, segura 40 ms, abre 140 ms. 18% das vezes pisca duas vezes.
-static unsigned long blinkT0 = 0;
-static int blinkRepeat = 0;
-void updateBlink(unsigned long now) {
-  if (blinkDir == 0) {
-    blinkOpen = 1.0f;
-    if (now - lastBlink > nextBlinkDelay) { blinkDir = 1; blinkT0 = now; blinkRepeat = (random(0, 100) < 18) ? 1 : 0; }
-    return;
-  }
-  long t = (long)(now - blinkT0);
-  if (t < 0)        blinkOpen = 1.0f;
-  else if (t < 90)  blinkOpen = 1.0f - easeInOut(t / 90.0f);
-  else if (t < 130) blinkOpen = 0.0f;
-  else if (t < 270) blinkOpen = easeInOut((t - 130) / 140.0f);
-  else {
-    blinkOpen = 1.0f;
-    if (blinkRepeat > 0) { blinkRepeat--; blinkT0 = now + 70; }
-    else { blinkDir = 0; lastBlink = now; nextBlinkDelay = random(2200, 5200); }
-  }
-}
-
 void renderPetScreen() {
-  unsigned long now = millis();
-  static Mood lastMood = MOOD_NORMAL;
-  static unsigned long moodT0 = 0;
-  if (currentMood != lastMood) { lastMood = currentMood; moodT0 = now; }
-  float age   = (now - moodT0) / 1000.0f;           // segundos no humor atual
-  float enter = easeOutBack(age / 0.22f);           // entrada com mola
-  int   pop   = (int)lroundf((1.0f - enter) * 7.0f);// >0 agachadinho, <0 pulinho
-  float openIn = fminf(1.08f, 0.60f + 0.40f * enter);
-  const float PI_F = 3.14159265f;
-
   canvas->fillScreen(C_BG);
   drawNightStars();
   drawTopHUD();
 
-  int by = (int)lroundf(2.0f * sinf(now / 650.0f));
-  float k = smoothK(14.0f);
-  curLookX += (tgtLookX - curLookX) * k;
-  curLookY += (tgtLookY - curLookY) * k;
-  int lookX = (int)lroundf(curLookX), lookY = (int)lroundf(curLookY);
-  int lx = 35 + lookX, rx = 93 + lookX, cy = 69 + lookY + by;
+  unsigned long now = millis();
+  int by = (int)(2.0f * sinf(now / 650.0f));
+  curLookX += (tgtLookX - curLookX) * 0.25f;
+  curLookY += (tgtLookY - curLookY) * 0.25f;
+  int lx = 35+(int)curLookX, rx = 93+(int)curLookX, cy = 69+(int)curLookY+by;
 
   if (currentMood != MOOD_CURIOUS) drawAccessory(getActiveAcc(), by);
 
-  // ---------------- DORMINDO: respiracao lenta + Zs subindo ----------------
   if (currentMood == MOOD_SLEEP) {
     EyePalette pal = PALETTES[pet.eyeColor];
-    float br = sinf(now / 1100.0f);
-    int sb = (int)lroundf(2.5f * br);
-    canvas->fillRoundRect(19, 70 + sb, 30, 4, 2, pal.darkCol);
-    canvas->fillRoundRect(79, 70 + sb, 30, 4, 2, pal.darkCol);
-    canvas->setTextSize(1);
-    for (int i = 0; i < 3; i++) {
-      float ph = fmodf(now / 2600.0f + i / 3.0f, 1.0f);
-      int zx = 88 + (int)(ph * 22) + (int)lroundf(2.0f * sinf(ph * 9.0f));
-      int zy = 56 - (int)(ph * 32);
-      bool big = ph > 0.45f;
-      canvas->setTextSize(big ? 2 : 1);
-      canvas->setTextColor(ph > 0.8f ? C_DGRAY : C_GRAY);
-      canvas->setCursor(zx, zy);
-      canvas->print(big ? "Z" : "z");
-    }
-    canvas->drawCircle(64, 100 + sb, br > 0.3f ? 5 : 3, C_GRAY);   // bolha respirando
+    canvas->fillRoundRect(19,70+by,30,4,2,pal.darkCol);
+    canvas->fillRoundRect(79,70+by,30,4,2,pal.darkCol);
+    int st = (now/550)%3;
+    canvas->setTextColor(C_GRAY); canvas->setTextSize(1);
+    if (st>=0) { canvas->setCursor(92,50); canvas->print("z"); }
+    if (st>=1) { canvas->setCursor(100,39); canvas->print("Z"); }
+    if (st>=2) { canvas->setCursor(110,28); canvas->print("Z"); }
+    canvas->drawCircle(64,100+by,3,C_GRAY);
     pushCanvas(); return;
   }
-
-  // ---------------- BOCEJO: olhos fecham e boca abre/fecha em curva ----------------
   if (currentMood == MOOD_YAWN) {
-    float t = fminf(1.0f, age / 3.0f), s = sinf(PI_F * t);
-    float op = fmaxf(0.18f, 1.0f - 0.82f * s);
-    bool tear = s > 0.4f;
-    drawAnimeEye(35, 68, 34, 40, op, 0, 0, true,  tear, false, false, false);
-    drawAnimeEye(93, 68, 34, 40, op, 0, 0, false, tear, false, false, false);
-    drawBlush(18, 90); drawBlush(110, 90);
-    int r = 2 + (int)lroundf(8.0f * s);
-    if (r > 3) { canvas->fillCircle(64, 103, r, C_PINK); canvas->drawCircle(64, 103, r + 1, C_WHITE); }
-    else drawMouth(0, 0);
+    drawAnimeEye(35,68,34,40,0.22f,0,0,true,true,false,false,false);
+    drawAnimeEye(93,68,34,40,0.22f,0,0,false,true,false,false,false);
+    drawBlush(18,90); drawBlush(110,90); drawMouth(5,0);
     pushCanvas(); return;
   }
-
-  // ---------------- ESPIRRO: antecipacao -> ATCHIM -> timidez ----------------
   if (currentMood == MOOD_SNEEZE) {
-    if (age < 1.1f) {
-      float a = easeInOut(age / 1.1f);
-      int sh = (int)lroundf(a * 2.5f * sinf(now / 45.0f));
-      int up = (int)lroundf(a * 6.0f);
-      float op = 1.0f - 0.72f * a;
-      drawAnimeEye(35 + sh, 66 - up, 34, 38, op, 0, -4, true,  false, false, false, false);
-      drawAnimeEye(93 + sh, 66 - up, 34, 38, op, 0, -4, false, false, false, false, false);
-      drawMouth(2, -3);
-    } else if (age < 1.9f) {
-      float p = age - 1.1f;
-      int j = (int)lroundf(3.0f * sinf(now / 28.0f) * (1.0f - p / 0.8f));
-      canvas->drawLine(22 + j, 57, 46 + j, 65, C_WHITE); canvas->drawLine(22 + j, 73, 46 + j, 65, C_WHITE);
-      canvas->drawLine(106 + j, 57, 82 + j, 65, C_WHITE); canvas->drawLine(106 + j, 73, 82 + j, 65, C_WHITE);
-      for (int i = 0; i < 5; i++) {                       // perdigotos saindo
-        float ang = -0.9f + 0.45f * i, r = 8.0f + p * 70.0f;
-        int sx = 64 + (int)(r * sinf(ang)), sy = 92 + (int)(r * cosf(ang) * 0.35f);
-        if (sx > 2 && sx < 126 && sy < 124) canvas->fillCircle(sx, sy, 1, C_TEAR);
-      }
-      drawCenter("ATCHIM!", 106, C_GOLD, 1);
+    unsigned long dt = now - moodStart;
+    if (dt < 1100) {
+      int sh = ((now/60)%2==0) ? -1 : 1;
+      drawAnimeEye(35+sh,62,34,38,0.28f,0,-4,true,false,false,false,false);
+      drawAnimeEye(93+sh,62,34,38,0.28f,0,-4,false,false,false,false,false);
+      drawMouth(2,-3);
+    } else if (dt < 1900) {
+      canvas->drawLine(22,57,46,65,C_WHITE); canvas->drawLine(22,73,46,65,C_WHITE);
+      canvas->drawLine(106,57,82,65,C_WHITE); canvas->drawLine(106,73,82,65,C_WHITE);
+      drawCenter("ATCHIM!",106,C_GOLD,1);
     } else {
-      float op = fmaxf(0.25f, easeOut((age - 1.9f) / 0.3f));
-      drawAnimeEye(35, 68, 34, 42, op, 5, 4, true,  false, false, false, false);
-      drawAnimeEye(93, 68, 34, 42, op, 5, 4, false, false, false, false, false);
-      drawBlush(18, 90); drawBlush(110, 90); drawMouth(0, 0);
+      drawAnimeEye(35,68,34,42,1.0f,5,4,true,false,false,false,false);
+      drawAnimeEye(93,68,34,42,1.0f,5,4,false,false,false,false,false);
+      drawBlush(18,90); drawBlush(110,90); drawMouth(0,0);
     }
     pushCanvas(); return;
   }
-
-  // ---------------- CURIOSO: zoom com mola ----------------
   if (currentMood == MOOD_CURIOUS) {
-    float z = easeOutBack(age / 0.35f);
-    int w = (int)lroundf(34 + 10 * z), h = (int)lroundf(42 + 12 * z);
-    drawAnimeEye(34, 66, w, h, blinkOpen, curLookX, curLookY, true,  false, false, false, false);
-    drawAnimeEye(94, 66, w, h, blinkOpen, curLookX, curLookY, false, false, false, false, false);
-    drawMouth(2, 6); pushCanvas(); return;
+    drawAnimeEye(34,66,44,54,blinkOpen,curLookX,curLookY,true,false,false,false,false);
+    drawAnimeEye(94,66,44,54,blinkOpen,curLookX,curLookY,false,false,false,false,false);
+    drawMouth(2,6); pushCanvas(); return;
   }
-
-  // ---------------- SUPER AMOR: chuva de coracoes balancando ----------------
   if (currentMood == MOOD_SUPER_LOVE) {
-    int hop = (int)lroundf(4.0f * fabsf(sinf(now / 150.0f))) + (pop > 0 ? pop : 0);
-    drawHappyArcEye(35, 65 - hop, true); drawHappyArcEye(93, 65 - hop, false);
-    drawBlush(17, 88 - hop); drawBlush(111, 88 - hop); drawMouth(1, -hop);
-    for (int i = 0; i < 6; i++) {
-      int hy = 120 - ((int)(now / 22 + i * 23) % 105);
-      int hx = 12 + i * 20 + (int)lroundf(4.0f * sinf(now / 260.0f + i));
-      drawMiniHeart(hx, hy, (i % 2 == 0) ? C_HEART : C_PINK);
+    int hop = (int)(4.0f * fabsf(sinf(now/150.0f)));
+    drawHappyArcEye(35,65-hop,true); drawHappyArcEye(93,65-hop,false);
+    drawBlush(17,88-hop); drawBlush(111,88-hop); drawMouth(1,-hop);
+    for (int i=0; i<6; i++) {
+      int hy = 120 - ((int)(now/22 + i*23) % 105);
+      drawMiniHeart(12+i*20, hy, (i%2==0)?C_HEART:C_PINK);
     }
     if (loveLabel.startsWith("Nivel")) {
-      canvas->fillRoundRect(20, 104, 88, 18, 6, C_CARD2); drawCenter(loveLabel, 109, C_GOLD, 1);
+      canvas->fillRoundRect(20,104,88,18,6,C_CARD2); drawCenter(loveLabel,109,C_GOLD,1);
     }
     pushCanvas(); return;
   }
-
-  // ---------------- FELIZ ----------------
   if (currentMood == MOOD_HAPPY) {
-    int hop = (int)lroundf(3.0f * fabsf(sinf(now / 180.0f))) + (pop > 0 ? pop : 0);
-    drawHappyArcEye(35, 66 - hop, true); drawHappyArcEye(93, 66 - hop, false);
-    drawBlush(18, 88 - hop); drawBlush(110, 88 - hop); drawMouth(1, -hop);
-    int dy = ((now / 200) % 2 == 0) ? 0 : -2;
-    canvas->drawLine(64, 28 + dy, 64, 34 + dy, C_GOLD); canvas->drawLine(61, 31 + dy, 67, 31 + dy, C_GOLD);
+    int hop = (int)(3.0f * fabsf(sinf(now/180.0f)));
+    drawHappyArcEye(35,66-hop,true); drawHappyArcEye(93,66-hop,false);
+    drawBlush(18,88-hop); drawBlush(110,88-hop); drawMouth(1,-hop);
+    int dy = ((now/200)%2==0) ? 0 : -2;
+    canvas->drawLine(64,28+dy,64,34+dy,C_GOLD); canvas->drawLine(61,31+dy,67,31+dy,C_GOLD);
     pushCanvas(); return;
   }
-
-  // ---------------- PISCADINHA: olho fecha e abre suave ----------------
   if (currentMood == MOOD_WINK) {
-    float rem = ((long)moodUntil - (long)now) / 1000.0f;
-    drawAnimeEye(35, 68 + by, 34, 42, 1.0f, 3, 0, true, false, false, false, false);
-    if (age < 0.12f)
-      drawAnimeEye(93, 68 + by, 34, 42, 1.0f - 0.85f * easeInOut(age / 0.12f), -3, 0, false, false, false, false, false);
-    else if (rem < 0.18f)
-      drawAnimeEye(93, 68 + by, 34, 42, 0.15f + 0.85f * easeInOut(1.0f - rem / 0.18f), -3, 0, false, false, false, false, false);
-    else
-      drawHappyArcEye(93, 68 + by, false);
-    drawBlush(18, 91 + by); drawBlush(110, 91 + by); drawMouth(0, by);
-    drawMiniHeart(108 + (int)lroundf(3.0f * sinf(now / 200.0f)), 44 - (int)((now / 45) % 16), C_PINK);
+    drawAnimeEye(35,68+by,34,42,1.0f,3,0,true,false,false,false,false);
+    drawHappyArcEye(93,68+by,false);
+    drawBlush(18,91+by); drawBlush(110,91+by); drawMouth(0,by);
+    drawMiniHeart(108, 44 - ((now/45)%16), C_PINK);
     pushCanvas(); return;
   }
-
-  // ---------------- AMOR: pupilas de coracao pulsando ----------------
   if (currentMood == MOOD_LOVE) {
-    int ey = 63 + (pop > 0 ? pop / 2 : 0);
-    drawAnimeEye(35, ey, 34, 42, 1.0f, 0, 0, true,  false, true, false, false);
-    drawAnimeEye(93, ey, 34, 42, 1.0f, 0, 0, false, false, true, false, false);
-    drawBlush(17, 86); drawBlush(111, 86);
-    for (int i = 0; i < 4; i++) {
-      float ph = fmodf(now / 1800.0f + i * 0.25f, 1.0f);
-      int hx = ((i % 2) ? 112 : 8) + (int)lroundf(4.0f * sinf(ph * 10.0f + i));
-      int hy = 98 - (int)(ph * 70);
-      if (hy > 14) drawMiniHeart(hx, hy, (i % 2) ? C_PINK : C_HEART);
-    }
-    canvas->fillRoundRect(6, 102, 116, 20, 8, C_CARD2);
-    canvas->drawRoundRect(6, 102, 116, 20, 8, C_PINK);
-    drawCenter(loveLabel, 108, C_WHITE, 1);
+    drawAnimeEye(35,63,34,42,1.0f,0,0,true,false,true,false,false);
+    drawAnimeEye(93,63,34,42,1.0f,0,0,false,false,true,false,false);
+    drawBlush(17,86); drawBlush(111,86);
+    int fy = (now/55)%18;
+    drawMiniHeart(6,42-fy/2,C_HEART); drawMiniHeart(114,36+fy/2,C_PINK);
+    canvas->fillRoundRect(6,102,116,20,8,C_CARD2);
+    canvas->drawRoundRect(6,102,116,20,8,C_PINK);
+    drawCenter(loveLabel,108,C_WHITE,1);
     pushCanvas(); return;
   }
-
-  // ---------------- BRINCANDO COM ESTRELA: movimento por tempo + rastro ----------------
   if (currentMood == MOOD_PLAY_STAR) {
-    starAngle += 3.0f * gDt;
+    starAngle += 0.11f;
     int sx = 64 + (int)(46.0f * sinf(starAngle));
-    int sy = 44 + (int)(22.0f * sinf(starAngle * 2.0f));
-    tgtLookX = (sx - 64) * 0.16f; tgtLookY = (sy - 64) * 0.14f;
-    drawAnimeEye(lx, cy, 34, 42, blinkOpen, curLookX, curLookY, true,  false, false, false, false);
-    drawAnimeEye(rx, cy, 34, 42, blinkOpen, curLookX, curLookY, false, false, false, false, false);
-    drawMouth(0, by);
-    for (int i = 4; i >= 1; i--) {
-      float a = starAngle - 0.16f * i;
-      int tx = 64 + (int)(46.0f * sinf(a)), ty = 44 + (int)(22.0f * sinf(a * 2.0f));
-      canvas->fillCircle(tx, ty, i < 3 ? 2 : 1, i < 3 ? C_GOLD : C_DGRAY);
-    }
-    canvas->fillCircle(sx, sy, 3, C_GOLD);
-    canvas->drawLine(sx - 6, sy, sx + 6, sy, C_WHITE); canvas->drawLine(sx, sy - 6, sx, sy + 6, C_WHITE);
+    int sy = 44 + (int)(22.0f * sinf(starAngle*2.0f));
+    tgtLookX = (sx-64)*0.16f; tgtLookY = (sy-64)*0.14f;
+    drawAnimeEye(lx,cy,34,42,blinkOpen,curLookX,curLookY,true,false,false,false,false);
+    drawAnimeEye(rx,cy,34,42,blinkOpen,curLookX,curLookY,false,false,false,false,false);
+    drawMouth(0,by);
+    canvas->fillCircle(sx,sy,3,C_GOLD);
+    canvas->drawLine(sx-6,sy,sx+6,sy,C_WHITE); canvas->drawLine(sx,sy-6,sx,sy+6,C_WHITE);
+    canvas->fillCircle(64+(int)(46.0f*sinf(starAngle-0.35f)), 44+(int)(22.0f*sinf((starAngle-0.35f)*2.0f)), 1, C_GOLD);
     pushCanvas(); return;
   }
-
-  // ---------------- MUSICA: balanco + notas flutuando ----------------
   if (currentMood == MOOD_PLAY_MUSIC) {
-    int b = (int)lroundf(4.0f * sinf(now / 150.0f));
-    drawHappyArcEye(35, 68 + b, true); drawHappyArcEye(93, 68 - b, false);
-    drawBlush(18, 90); drawBlush(110, 90); drawMouth(2, 0);
-    static const uint16_t NC[3] = {C_GOLD, C_PINK, C_LOCAL};
-    static const int NX[3] = {18, 106, 64};
-    for (int i = 0; i < 3; i++) {
-      float ph = fmodf(now / 1500.0f + i / 3.0f, 1.0f);
-      int nx = NX[i] + (int)lroundf(4.0f * sinf(ph * 8.0f + i));
-      int ny = 58 - (int)(ph * 36);
-      if (ny < 15) continue;
-      canvas->fillCircle(nx, ny, 2, NC[i]);
-      canvas->drawLine(nx + 2, ny, nx + 2, ny - 8, NC[i]);
-      if (i == 2) canvas->drawLine(nx + 2, ny - 8, nx + 6, ny - 6, NC[i]);
-    }
+    int b = (int)(4.0f * sinf(now/150.0f));
+    drawHappyArcEye(35,68+b,true); drawHappyArcEye(93,68-b,false);
+    drawBlush(18,90); drawBlush(110,90); drawMouth(2,0);
+    int ny = (now/50)%24;
+    canvas->fillCircle(18,46-ny,2,C_GOLD); canvas->drawLine(20,46-ny,20,38-ny,C_GOLD);
+    canvas->fillCircle(106,50-((ny+12)%24),2,C_PINK); canvas->drawLine(108,50-((ny+12)%24),108,42-((ny+12)%24),C_PINK);
+    canvas->fillCircle(64,34-ny/2,3,C_LOCAL); canvas->drawLine(67,34-ny/2,67,24-ny/2,C_LOCAL);
     pushCanvas(); return;
   }
-
-  // ---------------- COMENDO ----------------
   if (currentMood == MOOD_EAT) {
-    int bob = ((now / 160) % 2 == 0) ? 0 : 1;
-    drawHappyArcEye(35, 64 + bob, true); drawHappyArcEye(93, 64 + bob, false);
-    drawBlush(18, 86 + bob); drawBlush(110, 86 + bob); drawMouth(4, 0);
+    drawHappyArcEye(35,64,true); drawHappyArcEye(93,64,false);
+    drawBlush(18,86); drawBlush(110,86); drawMouth(4,0);
     pushCanvas(); return;
   }
 
-  // ---------------- NORMAL / FOME / BRAVO / SURPRESO / TIMIDO ----------------
-  bool teary = (currentMood == MOOD_HUNGRY), angry = (currentMood == MOOD_ANGRY), surp = (currentMood == MOOD_SURPRISED);
-  int tre = teary ? (int)lroundf(0.8f * sinf(now / 55.0f)) : 0;      // tremidinha de fome
-  float op = blinkOpen * openIn;
-  int gcy = cy + (pop > 0 ? pop / 2 : 0);
-  drawAnimeEye(lx + tre, gcy, 34, 42, op, curLookX, curLookY, true,  teary, false, angry, surp);
-  drawAnimeEye(rx + tre, gcy, 34, 42, op, curLookX, curLookY, false, teary, false, angry, surp);
+  bool teary=(currentMood==MOOD_HUNGRY), angry=(currentMood==MOOD_ANGRY), surp=(currentMood==MOOD_SURPRISED);
+  drawAnimeEye(lx,cy,34,42,blinkOpen,curLookX,curLookY,true,teary,false,angry,surp);
+  drawAnimeEye(rx,cy,34,42,blinkOpen,curLookX,curLookY,false,teary,false,angry,surp);
 
-  if (currentMood == MOOD_SHY) { drawBlush(18, 92 + by); drawBlush(110, 92 + by); drawMouth(0, by); }
-  else if (surp) { drawMouth(2, 0); canvas->setTextSize(2); canvas->setTextColor(C_GOLD); canvas->setCursor(60, 22 + (pop > 0 ? pop : 0)); canvas->print("!"); }
+  if (currentMood == MOOD_SHY) { drawBlush(18,92+by); drawBlush(110,92+by); drawMouth(0,by); }
+  else if (surp) { drawMouth(2,0); canvas->setTextSize(2); canvas->setTextColor(C_GOLD); canvas->setCursor(60,22); canvas->print("!"); }
   else if (angry) {
-    int g = ((now / 180) % 2 == 0) ? 0 : 1;                           // veia latejando
-    drawMouth(3, 0);
-    canvas->drawLine(108 - g, 24 - g, 113, 29, C_HEART); canvas->drawLine(118 + g, 24 - g, 113, 29, C_HEART);
-    canvas->drawLine(108 - g, 34 + g, 113, 29, C_HEART); canvas->drawLine(118 + g, 34 + g, 113, 29, C_HEART);
-    canvas->fillCircle(113, 29, 2, C_BG);
-  } else if (teary) { drawMouth(3, by); drawCenter("Fominha...", 115, C_FOOD, 1); }
-  else drawMouth(0, by);
+    drawMouth(3,0);
+    canvas->drawLine(108,24,113,29,C_HEART); canvas->drawLine(118,24,113,29,C_HEART);
+    canvas->drawLine(108,34,113,29,C_HEART); canvas->drawLine(118,34,113,29,C_HEART);
+    canvas->fillCircle(113,29,2,C_BG);
+  } else if (teary) { drawMouth(3,by); drawCenter("Fominha...",115,C_FOOD,1); }
+  else drawMouth(0,by);
 
   pushCanvas();
 }
@@ -1033,16 +879,15 @@ void updateAndRenderCatch() {
     drawCenter("BOOT: Voltar", 110, C_GRAY, 1);
     pushCanvas(); return;
   }
-  float stepK = fminf(gDt, 0.05f) * 25.0f;          // 1.0 = velocidade original a 25 fps
-  if (digitalRead(BTN_K1)==LOW) playerX = max(16.0f, playerX-4.4f*stepK);
-  if (digitalRead(BTN_K2)==LOW) playerX = min(112.0f, playerX+4.4f*stepK);
+  if (digitalRead(BTN_K1)==LOW) playerX = max(16.0f, playerX-4.4f);
+  if (digitalRead(BTN_K2)==LOW) playerX = min(112.0f, playerX+4.4f);
 
   canvas->setTextSize(1); canvas->setTextColor(C_WHITE);
   canvas->setCursor(4,3); canvas->print("Pts:"); canvas->print(catchScore);
   for (int i=0; i<catchLives; i++) drawMiniHeart(96+i*10, 3, C_HEART);
 
   for (int i=0; i<4; i++) {
-    catchItems[i].y += catchItems[i].speed * stepK;
+    catchItems[i].y += catchItems[i].speed;
     if (catchItems[i].y>=108 && catchItems[i].y<=118 && fabsf(catchItems[i].x-playerX)<17) {
       catchScore += catchItems[i].isGold ? 3 : 1;
       catchItems[i] = {(float)random(14,114), -(float)random(10,45), min(4.2f, 1.8f+catchScore*0.05f), random(0,5)==0};
@@ -1215,10 +1060,9 @@ void handleWifiAndMqtt() {
   unsigned long now = millis();
   if (WiFi.status() == WL_CONNECTED) {
     if (!ntpConfigured) { ntpConfigured = true; configTime(-3*3600, 0, "a.st1.ntp.br", "pool.ntp.org"); }
-    bool calm = screenSleeping || currentApp == APP_CLOCK || (currentApp == APP_PET && now >= moodUntil);
-    if (!mqtt.connected() && calm && now - lastMqttTry > 12000) {   // so tenta conectar em momento calmo
+    if (!mqtt.connected() && now - lastMqttTry > 12000) {
       lastMqttTry = now;
-      String cid = "PetDele-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+      String cid = "PetDela-" + String((uint32_t)ESP.getEfuseMac(), HEX);
       if (mqtt.connect(cid.c_str())) mqtt.subscribe(TOPIC_RX);
     }
     if (mqtt.connected()) mqtt.loop();
@@ -1243,8 +1087,6 @@ void handleWifiAndMqtt() {
     lastWifiCheck = now; wifiScanning = true; WiFi.scanNetworks(true);
   }
 }
-
-#include "lab.h"   // menu secreto LAB 2.4G / BLE (K1+K2 juntos por 0,7 s)
 
 // ===================== PORTAL WEB PREMIUM =====================
 const char HTML_PORTAL[] PROGMEM = R"rawliteral(
@@ -1469,14 +1311,14 @@ void startOtaPortal() {
   mqtt.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP);
-  WiFi.softAP("Chaveiro-Dele-Setup", "12345678");
+  WiFi.softAP("Chaveiro-Pet-Setup", "12345678");
 
   canvas->fillScreen(C_BG);
   canvas->fillRoundRect(4,4,120,20,6,C_CARD2);
   drawCenter("PORTAL DO PET v3", 10, C_PINK, 1);
   canvas->setTextSize(1);
   canvas->setTextColor(C_WHITE); canvas->setCursor(8,34); canvas->print("Wi-Fi do chaveiro:");
-  canvas->setTextColor(C_LOCAL); canvas->setCursor(8,46); canvas->print("Chaveiro-Dele-Setup");
+  canvas->setTextColor(C_LOCAL); canvas->setCursor(8,46); canvas->print("Chaveiro-Pet-Setup");
   canvas->setTextColor(C_WHITE); canvas->setCursor(8,64); canvas->print("Senha: 12345678");
   canvas->setTextColor(C_OK);    canvas->setCursor(8,86); canvas->print("Abra no navegador:");
   canvas->setCursor(8,98); canvas->print("http://192.168.4.1");
@@ -1729,14 +1571,12 @@ void setup() {
   tft.fillScreen(C_BG);
 
   canvas = new GFXcanvas16(128, 128);
-  prevFrame = (uint16_t*)calloc(128 * 128, sizeof(uint16_t));   // se falhar, cai no envio completo
 
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
   setupEspNow();
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
-  mqtt.setSocketTimeout(2);   // connect do MQTT nao trava a tela por 15 s
 
   lastInteract = millis();
   lastAutoPlay = millis();
@@ -1747,7 +1587,6 @@ void setup() {
 
 void loop() {
   if (otaMode) { server.handleClient(); return; }
-  if (labPoll()) return;
 
   unsigned long now = millis();
   handleWifiAndMqtt();
@@ -1781,9 +1620,7 @@ void loop() {
     }
   }
 
-  unsigned long el = now - lastFrame;
-  if (el < FRAME_MS) { delay(el + 8 < FRAME_MS ? 4 : 1); return; }   // cede CPU em vez de girar a 100%
-  gDt = fminf(0.1f, fmaxf(0.001f, el / 1000.0f));
+  if (now - lastFrame < 40) return;
   lastFrame = now;
 
   if (currentApp == APP_MENU)   { renderMenuScreen();   return; }
@@ -1814,30 +1651,17 @@ void loop() {
     }
   }
 
-  updateBlink(now);
+  if (blinkDir==0 && now-lastBlink > nextBlinkDelay) blinkDir = -1;
+  else if (blinkDir==-1) { blinkOpen -= 0.34f; if (blinkOpen<=0.0f) { blinkOpen=0.0f; blinkDir=1; } }
+  else if (blinkDir==1)  { blinkOpen += 0.34f; if (blinkOpen>=1.0f) { blinkOpen=1.0f; blinkDir=0; lastBlink=now; nextBlinkDelay=random(2200,5200); } }
 
-  // Olhar: alvo muda a cada 1,8-3,8 s (as vezes volta pro centro) + micro-movimentos de vida.
-  // Trocas grandes de olhar as vezes vem junto com uma piscada, como num olho de verdade.
-  bool roaming = (currentMood == MOOD_NORMAL || currentMood == MOOD_HUNGRY || currentMood == MOOD_CURIOUS);
-  static float baseX = 0, baseY = 0, jitX = 0, jitY = 0;
-  static unsigned long nextJit = 0, nextLook = 0;
-  if (roaming) {
-    if (now > nextLook) {
-      nextLook = now + random(1800, 3800);
-      float nx = (float)random(-9, 10), ny = (float)random(-5, 6);
-      if (random(0, 4) == 0) { nx = 0; ny = 0; }
-      if (fabsf(nx - baseX) > 8 && blinkDir == 0 && random(0, 3) == 0) { blinkDir = 1; blinkT0 = now; blinkRepeat = 0; }
-      baseX = nx; baseY = ny;
-    }
-    if (now > nextJit) {
-      nextJit = now + random(280, 800);
-      jitX = (float)random(-1, 2); jitY = (float)random(-1, 2) * 0.5f;
-    }
-    tgtLookX = baseX + jitX; tgtLookY = baseY + jitY;
-  } else if (currentMood == MOOD_SHY) {
-    tgtLookX = 6.0f; tgtLookY = 5.0f;
-  } else if (currentMood != MOOD_PLAY_STAR) {
-    tgtLookX = 0.0f; tgtLookY = 0.0f; baseX = 0; baseY = 0;
+  if ((currentMood==MOOD_NORMAL || currentMood==MOOD_HUNGRY || currentMood==MOOD_CURIOUS) && now-lastLook > 2800) {
+    lastLook = now;
+    tgtLookX = (float)random(-9, 10);
+    tgtLookY = (float)random(-5, 6);
+  } else if (currentMood == MOOD_SHY) { tgtLookX = 6.0f; tgtLookY = 5.0f; }
+  else if (currentMood != MOOD_PLAY_STAR && currentMood != MOOD_NORMAL && currentMood != MOOD_HUNGRY && currentMood != MOOD_CURIOUS) {
+    tgtLookX = 0.0f; tgtLookY = 0.0f;
   }
 
   renderPetScreen();
