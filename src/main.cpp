@@ -1,15 +1,11 @@
 /*
  * =========================================================================
- * CHAVEIRO PET ANIME v2.0 - PERFIL DELA
+ * CHAVEIRO PET ANIME v2.1 - PERFIL DELA
  * Placa: Spotpear ESP32-C3 1.44" ST7735 (128x128)
- * Recursos:
- *   - Olhos estilo Anime com buffer sem flicker (GFXcanvas16) + 12 humores
- *   - Brincadeiras autônomas (perseguir estrelinha + cantarolando)
- *   - Tela Papel de Parede do Casal (upload direto da galeria via celular!)
- *   - Tela Relógio NTP + Contador de Dias Juntos
- *   - Mini-jogo "Pega Corações" com recorde salvo
- *   - Multi-Wi-Fi (3 slots) + ESP-NOW (perto) + MQTT (longe) + Web OTA
- *   - Controle de brilho PWM + desligamento automático da tela p/ bateria
+ * Novidades v2.1:
+ *   - Desligamento real da tela (ST7735 DISPOFF + SLPIN + Backlight) em 60s
+ *   - Tempo de tela e pino de Backlight configuráveis pelo Portal Web
+ *   - Indicador de bateria discreto no HUD (Estimador 300mAh + modo Sensor IO1)
  * =========================================================================
  */
 
@@ -34,14 +30,12 @@
 #define TFT_CS    2
 #define TFT_DC    0
 #define TFT_RST   5
-#define TFT_BL    1
 
 #define BTN_K1    8   // Clique: Carinho / Esq | Segurar 3s: Portal Config/OTA
 #define BTN_K2    10  // Clique: Comida / Dir  | Segurar 1.2s: Trocar Tela
 #define BTN_BOOT  9   // Clique: Mandar Amor / Sair Jogo | Segurar 1.5s: Brincar
 
 // ===================== CONFIGURAÇÕES DO CASAL =====================
-// Use exatamente o mesmo TOKEN e tópicos invertidos no seu chaveiro depois!
 const char* COUPLE_TOKEN = "CASAL_CHAVEIRO_9482";
 const char* MQTT_BROKER  = "broker.emqx.io";
 const int   MQTT_PORT    = 1883;
@@ -126,10 +120,13 @@ struct PetData {
   int fome      = 85;
   int carinho   = 85;
   int energia   = 90;
-  int eyeColor  = 1;     // Padrão: Rosa Sakura (pode mudar no portal)
+  int eyeColor  = 1;
   int highScore = 0;
+  int sleepSec  = 60;    // Tempo padrão para desligar tela: 60s
+  int blPin     = 1;     // 1=IO1, 6=IO6, 7=IO7, -1=Somente LCD Sleep
+  int battMode  = 0;     // 0=Estimativa 300mAh | 1=Sensor ADC no IO1 (divisor 1:1)
   String name   = "Mochi";
-  String startDate = ""; // Formato YYYY-MM-DD
+  String startDate = "";
 };
 
 PetData pet;
@@ -139,26 +136,30 @@ Mood currentMood         = MOOD_NORMAL;
 // Multi-Wi-Fi (3 slots)
 String wifiSsid[3] = {"", "", ""};
 String wifiPass[3] = {"", "", ""};
-bool wifiScanning        = false;
+bool wifiScanning          = false;
 unsigned long lastWifiCheck = 0;
 unsigned long wifiConnectUntil = 0;
 unsigned long lastMqttTry   = 0;
-bool ntpConfigured       = false;
-bool espNowReady         = false;
-bool otaMode             = false;
-bool hasWallpaper        = false;
-bool wpNeedsDraw         = true;
+bool ntpConfigured          = false;
+bool espNowReady            = false;
+bool otaMode                = false;
+bool hasWallpaper           = false;
+bool wpNeedsDraw            = true;
 
-// Energia e Brilho
-bool screenSleeping      = false;
-int  currentBrightness   = 220;
-unsigned long lastInteract = 0;
+// Energia, Brilho e Bateria
+bool screenSleeping         = false;
+bool ignoreUntilRelease     = false;
+int  currentBrightness      = 220;
+unsigned long lastInteract  = 0;
+float battPct               = 100.0f;
+unsigned long lastBattTick  = 0;
+unsigned long lastBattSave  = 0;
 
 // Animação suave dos olhinhos
 float curLookX = 0.0f, curLookY = 0.0f;
 float tgtLookX = 0.0f, tgtLookY = 0.0f;
 float blinkOpen = 1.0f;
-int   blinkDir  = 0; // 0=aberto, -1=fechando, 1=abrindo
+int   blinkDir  = 0;
 unsigned long lastBlink      = 0;
 unsigned long nextBlinkDelay = 3000;
 unsigned long lastLook       = 0;
@@ -168,9 +169,7 @@ unsigned long lastDecay      = 0;
 unsigned long lastFrame      = 0;
 int loveMsgIdx               = 0;
 String loveLabel             = "Saudade <3";
-
-// Dados da brincadeira autônoma (estrelinha)
-float starAngle = 0.0f;
+float starAngle              = 0.0f;
 
 // Mini-Jogo Pega Corações
 struct FallingItem {
@@ -196,23 +195,83 @@ typedef struct __attribute__((packed)) {
 
 uint8_t broadcastAddr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-// ===================== UTILITÁRIOS =====================
+// ===================== CONTROLE DE TELA E BATERIA =====================
+int getEffectiveBlPin() {
+  // Evita conflito se o usuário ativar sensor ADC real no IO1
+  if (pet.battMode == 1 && pet.blPin == 1) return -1;
+  return pet.blPin;
+}
+
 void setBacklight(int level) {
   level = constrain(level, 0, 255);
+  int pin = getEffectiveBlPin();
   if (level != currentBrightness) {
     currentBrightness = level;
-    analogWrite(TFT_BL, level);
+    if (pin >= 0) {
+      analogWrite(pin, level);
+    }
   }
+}
+
+void enterScreenSleep() {
+  if (screenSleeping) return;
+  screenSleeping = true;
+  setBacklight(0);
+  tft.fillScreen(C_BG);
+  tft.enableDisplay(false);
+  tft.enableSleep(true);
 }
 
 void wakeScreen() {
   lastInteract = millis();
   if (screenSleeping) {
     screenSleeping = false;
+    tft.enableSleep(false);
+    delay(120); // Tempo obrigatório do ST7735 após sair do modo sleep
+    tft.enableDisplay(true);
     setBacklight(220);
     if (currentScreen == SCR_WALLPAPER) wpNeedsDraw = true;
   } else if (currentBrightness < 220) {
     setBacklight(220);
+  }
+}
+
+void saveBatteryEst() {
+  prefs.begin("pet_v2", false);
+  prefs.putFloat("batt", battPct);
+  prefs.end();
+}
+
+void updateBattery() {
+  unsigned long now = millis();
+  if (now - lastBattTick < 5000UL) return;
+  float dtHours = (now - lastBattTick) / 3600000.0f;
+  lastBattTick = now;
+
+  if (pet.battMode == 1) {
+    // Leitura real via divisor de tensão 1:1 (dois resistores 100k) no pino IO1
+    uint32_t sumMv = 0;
+    for (int i = 0; i < 16; i++) {
+      sumMv += analogReadMilliVolts(1);
+    }
+    float vBat = ((sumMv / 16.0f) * 2.0f) / 1000.0f;
+    float pct = (vBat - 3.30f) * 100.0f / (4.18f - 3.30f);
+    battPct = constrain(pct, 0.0f, 100.0f);
+  } else {
+    // Estimativa calibrada para LiPo 300mAh conforme estado real do hardware
+    float mA = 75.0f; // Tela acesa + Wi-Fi/ESP-NOW
+    if (screenSleeping) {
+      mA = 26.0f;     // LCD em sleep + rádio em espera
+    } else if (currentBrightness <= 70) {
+      mA = 50.0f;     // Brilho reduzido dormindo
+    }
+    float drainPct = (mA * dtHours / 300.0f) * 100.0f;
+    battPct = max(0.0f, battPct - drainPct);
+
+    if (now - lastBattSave > 300000UL) { // Salva na Flash a cada 5 min
+      lastBattSave = now;
+      saveBatteryEst();
+    }
   }
 }
 
@@ -241,7 +300,6 @@ void drawMiniHeart(int x, int y, uint16_t color) {
 }
 
 void drawMiniFood(int x, int y) {
-  // Frutinha / moranguinho pixel art 7x7
   canvas->fillRect(x + 2, y, 3, 1, C_OK);
   canvas->fillRect(x + 1, y + 1, 5, 2, C_FOOD);
   canvas->fillRect(x + 2, y + 3, 3, 2, C_FOOD);
@@ -249,8 +307,18 @@ void drawMiniFood(int x, int y) {
   canvas->drawPixel(x + 2, y + 2, C_GOLD);
 }
 
+void drawBatteryIcon(int x, int y, int pct) {
+  pct = constrain(pct, 0, 100);
+  uint16_t fillCol = (pct <= 20) ? C_HEART : (pct <= 50 ? C_GOLD : C_OK);
+  canvas->drawRoundRect(x, y, 20, 9, 2, C_GRAY);
+  canvas->fillRect(x + 20, y + 2, 2, 5, C_GRAY);
+  int w = map(pct, 0, 100, 0, 16);
+  if (w > 0) {
+    canvas->fillRect(x + 2, y + 2, w, 5, fillCol);
+  }
+}
+
 void drawBlush(int cx, int cy) {
-  // Bochecha anime rosada com risquinhos ///
   canvas->fillRoundRect(cx - 8, cy - 3, 16, 6, 3, C_BLUSH);
   canvas->drawLine(cx - 5, cy + 1, cx - 3, cy - 2, C_WHITE);
   canvas->drawLine(cx - 1, cy + 1, cx + 1, cy - 2, C_WHITE);
@@ -265,8 +333,12 @@ void loadSettings() {
   pet.energia   = prefs.getInt("energia", 90);
   pet.eyeColor  = constrain(prefs.getInt("color", 1), 0, 5);
   pet.highScore = prefs.getInt("hscore", 0);
+  pet.sleepSec  = constrain(prefs.getInt("sleep", 60), 20, 600);
+  pet.blPin     = prefs.getInt("blpin", 1);
+  pet.battMode  = constrain(prefs.getInt("bmode", 0), 0, 1);
   pet.name      = prefs.getString("name", "Mochi");
   pet.startDate = prefs.getString("sdate", "");
+  battPct       = constrain(prefs.getFloat("batt", 100.0f), 0.0f, 100.0f);
   prefs.end();
 
   prefs.begin("wifi_v2", true);
@@ -275,18 +347,6 @@ void loadSettings() {
     wifiPass[i] = prefs.getString(("p" + String(i)).c_str(), "");
   }
   prefs.end();
-
-  // Migra Wi-Fi salvo na v1.0 se existir e o slot 0 estiver vazio
-  if (wifiSsid[0].length() == 0) {
-    prefs.begin("wifi_cfg", true);
-    String oldS = prefs.getString("ssid", "");
-    String oldP = prefs.getString("pass", "");
-    prefs.end();
-    if (oldS.length() > 0) {
-      wifiSsid[0] = oldS;
-      wifiPass[0] = oldP;
-    }
-  }
 
   hasWallpaper = LittleFS.exists("/wallpaper.bin");
 }
@@ -302,32 +362,24 @@ void savePetStats() {
 
 // ===================== MOTOR DE OLHOS ANIME =====================
 void drawTopHUD() {
-  // Barra superior minimalista (15px de altura)
-  drawMiniFood(4, 4);
-  canvas->fillRoundRect(13, 5, 34, 5, 2, C_TRACK);
-  int wF = map(constrain(pet.fome, 0, 100), 0, 100, 0, 34);
-  if (wF > 0) canvas->fillRoundRect(13, 5, wF, 5, 2, pet.fome < 25 ? C_HEART : C_FOOD);
+  // Fome (esquerda)
+  drawMiniFood(3, 4);
+  canvas->fillRoundRect(12, 5, 30, 5, 2, C_TRACK);
+  int wF = map(constrain(pet.fome, 0, 100), 0, 100, 0, 30);
+  if (wF > 0) canvas->fillRoundRect(12, 5, wF, 5, 2, pet.fome < 25 ? C_HEART : C_FOOD);
 
-  drawMiniHeart(52, 4, C_PINK);
-  canvas->fillRoundRect(61, 5, 34, 5, 2, C_TRACK);
-  int wC = map(constrain(pet.carinho, 0, 100), 0, 100, 0, 34);
-  if (wC > 0) canvas->fillRoundRect(61, 5, wC, 5, 2, C_PINK);
+  // Carinho (meio)
+  drawMiniHeart(47, 4, C_PINK);
+  canvas->fillRoundRect(56, 5, 30, 5, 2, C_TRACK);
+  int wC = map(constrain(pet.carinho, 0, 100), 0, 100, 0, 30);
+  if (wC > 0) canvas->fillRoundRect(56, 5, wC, 5, 2, C_PINK);
 
-  // Horário mini se NTP sincronizado, ou só indicador de rede
-  struct tm ti;
-  if (ntpConfigured && getLocalTime(&ti, 0) && ti.tm_year > 120) {
-    char buf[6];
-    snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
-    canvas->setTextSize(1);
-    canvas->setTextColor(C_GRAY);
-    canvas->setCursor(98, 4);
-    canvas->print(buf);
-    uint16_t dotCol = mqtt.connected() ? C_OK : (espNowReady ? C_LOCAL : C_GRAY);
-    canvas->fillCircle(125, 2, 1, dotCol);
-  } else {
-    uint16_t netCol = mqtt.connected() ? C_OK : (espNowReady ? C_LOCAL : C_GRAY);
-    canvas->fillCircle(120, 7, 3, netCol);
-  }
+  // Bolinha discreta de conexão (verde=MQTT, azul=ESP-NOW, cinza=offline)
+  uint16_t netCol = mqtt.connected() ? C_OK : (espNowReady ? C_LOCAL : C_GRAY);
+  canvas->fillCircle(93, 7, 2, netCol);
+
+  // Indicador de bateria discreto no canto superior direito
+  drawBatteryIcon(102, 3, (int)battPct);
 }
 
 void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float gy,
@@ -335,10 +387,8 @@ void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float g
   EyePalette pal = PALETTES[pet.eyeColor];
   int curH = max(4, (int)(h * openAmt));
 
-  // Olho quase fechado (piscando)
   if (curH <= 7) {
     canvas->fillRoundRect(cx - w / 2, cy - 2, w, 5, 2, pal.mainCol);
-    // Cílio lateral delicado
     int wingX = isLeft ? (cx - w / 2) : (cx + w / 2);
     int dir   = isLeft ? -4 : 4;
     canvas->drawLine(wingX, cy, wingX + dir, cy - 3, C_WHITE);
@@ -349,20 +399,16 @@ void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float g
   int y0 = cy - curH / 2;
   int rad = min(w / 2 - 1, curH / 2);
 
-  // 1. Base vibrante da íris
   canvas->fillRoundRect(x0, y0, w, curH, rad, pal.mainCol);
 
-  // 2. Sombra superior estilo anime (profundidade)
   int darkH = (int)(curH * 0.48f);
   if (darkH > 4) {
     canvas->fillRoundRect(x0 + 1, y0 + 1, w - 2, darkH, min(rad, darkH / 2), pal.darkCol);
   }
 
-  // 3. Brilho crescente inferior (luz refletida na íris)
   int glowH = max(4, (int)(curH * 0.24f));
   canvas->fillRoundRect(x0 + 4, y0 + curH - glowH - 2, w - 8, glowH, glowH / 2, pal.glowCol);
 
-  // 4. Pupila central (ou coração apaixonado)
   int px = cx + (int)(gx * 0.45f);
   int py = cy + (int)(gy * 0.35f) + 1;
   if (heartPupil) {
@@ -377,23 +423,19 @@ void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float g
     }
   }
 
-  // 5. Brilhos especulares kawaii (estilo anime)
   if (curH > 16) {
     canvas->fillCircle(x0 + 9, y0 + 10, surprised ? 5 : 4, C_WHITE);
     canvas->fillCircle(x0 + w - 8, y0 + curH - 10, 2, C_WHITE);
     canvas->drawPixel(x0 + 14, y0 + 7, C_WHITE);
   }
 
-  // 6. Cílios superiores curvados + pontinha externa
   canvas->fillRoundRect(x0 - 2, y0 - 2, w + 4, 5, 2, C_WHITE);
   int wingX = isLeft ? (x0 - 1) : (x0 + w);
   int dir   = isLeft ? -5 : 5;
   canvas->drawLine(wingX, y0 + 1, wingX + dir, y0 - 3, C_WHITE);
   canvas->drawLine(wingX, y0 + 2, wingX + dir, y0 - 2, C_WHITE);
 
-  // 7. Modificadores de expressão
   if (angry) {
-    // Pálpebra inclinada pra dentro (bravo/tsundere)
     if (isLeft) {
       canvas->fillTriangle(x0 - 3, y0 - 4, x0 + w + 3, y0 - 4, x0 + w + 3, y0 + 14, C_BG);
       canvas->drawLine(x0, y0, x0 + w, y0 + 12, C_WHITE);
@@ -406,12 +448,10 @@ void drawAnimeEye(int cx, int cy, int w, int h, float openAmt, float gx, float g
   }
 
   if (teary) {
-    // Olhos marejados brilhando
     int shimmer = ((millis() / 180) % 2 == 0) ? 0 : 1;
     canvas->fillRoundRect(x0 + 3, y0 + curH - 6, w - 6, 5, 2, C_TEAR);
     canvas->fillCircle(x0 + 8 + shimmer, y0 + curH - 4, 2, C_WHITE);
     canvas->fillCircle(x0 + w - 9 - shimmer, y0 + curH - 4, 2, C_WHITE);
-    // Pálpebra tristinha caída nos cantos externos
     if (isLeft) {
       canvas->fillTriangle(x0 - 3, y0 - 4, x0 + w + 3, y0 - 4, x0 - 3, y0 + 11, C_BG);
     } else {
@@ -424,10 +464,8 @@ void drawHappyArcEye(int cx, int cy, bool isLeft) {
   EyePalette pal = PALETTES[pet.eyeColor];
   canvas->fillCircle(cx, cy + 4, 17, pal.mainCol);
   canvas->fillCircle(cx, cy + 12, 17, C_BG);
-  // Realce branco no arco
   canvas->drawCircle(cx, cy + 3, 17, C_WHITE);
   canvas->fillRect(cx - 19, cy + 6, 38, 20, C_BG);
-  // Cílio lateral
   int wingX = isLeft ? (cx - 17) : (cx + 17);
   int dir   = isLeft ? -4 : 4;
   canvas->drawLine(wingX, cy + 4, wingX + dir, cy, C_WHITE);
@@ -436,25 +474,25 @@ void drawHappyArcEye(int cx, int cy, bool isLeft) {
 void drawMouth(int style) {
   int mx = 64, my = 101;
   switch (style) {
-    case 0: // Sorriso suave (:3 / u)
+    case 0:
       canvas->drawCircle(mx - 4, my, 4, C_WHITE);
       canvas->drawCircle(mx + 4, my, 4, C_WHITE);
       canvas->fillRect(mx - 9, my - 5, 18, 5, C_BG);
       break;
-    case 1: // Sorriso aberto feliz
+    case 1:
       canvas->fillCircle(mx, my - 1, 7, C_PINK);
       canvas->fillRect(mx - 8, my - 9, 16, 8, C_BG);
       canvas->drawLine(mx - 7, my - 1, mx + 7, my - 1, C_WHITE);
       break;
-    case 2: // Surpreso (o)
+    case 2:
       canvas->fillCircle(mx, my + 1, 4, C_PINK);
       canvas->drawCircle(mx, my + 1, 5, C_WHITE);
       break;
-    case 3: // Triste / embirrado (^)
+    case 3:
       canvas->drawLine(mx - 6, my + 3, mx, my - 2, C_WHITE);
       canvas->drawLine(mx, my - 2, mx + 6, my + 3, C_WHITE);
       break;
-    case 4: // Mastigando
+    case 4:
       if ((millis() / 160) % 2 == 0) {
         canvas->fillCircle(mx, my, 6, C_PINK);
         drawMiniFood(mx - 3, my + 8);
@@ -469,7 +507,6 @@ void renderPetScreen() {
   canvas->fillScreen(C_BG);
   drawTopHUD();
 
-  // Interpolação suave do olhar
   curLookX += (tgtLookX - curLookX) * 0.25f;
   curLookY += (tgtLookY - curLookY) * 0.25f;
 
@@ -490,8 +527,6 @@ void renderPetScreen() {
     if (step >= 0) { canvas->setCursor(92, 46); canvas->print("z"); }
     if (step >= 1) { canvas->setCursor(100, 35); canvas->print("Z"); }
     if (step >= 2) { canvas->setCursor(110, 24); canvas->print("Z"); }
-
-    // Boquinha serena dormindo
     canvas->drawCircle(64, 98, 3, C_GRAY);
     pushCanvas();
     return;
@@ -503,7 +538,6 @@ void renderPetScreen() {
     drawBlush(18, 86);
     drawBlush(110, 86);
     drawMouth(1);
-    // Brilhinhos flutuando
     int dy = ((millis() / 200) % 2 == 0) ? 0 : -2;
     canvas->drawLine(64, 26 + dy, 64, 32 + dy, C_GOLD);
     canvas->drawLine(61, 29 + dy, 67, 29 + dy, C_GOLD);
@@ -527,12 +561,10 @@ void renderPetScreen() {
     drawBlush(17, 86);
     drawBlush(111, 86);
 
-    // Coraçõezinhos flutuando nos cantos
     int fy = (millis() / 60) % 18;
     drawMiniHeart(6, 40 - fy / 2, C_HEART);
     drawMiniHeart(114, 34 + fy / 2, C_PINK);
 
-    // Faixa elegante com o recadinho
     canvas->fillRoundRect(8, 102, 112, 20, 8, 0x2084);
     canvas->drawRoundRect(8, 102, 112, 20, 8, C_PINK);
     canvas->setTextSize(1);
@@ -545,7 +577,6 @@ void renderPetScreen() {
   }
 
   if (currentMood == MOOD_PLAY_STAR) {
-    // Estrelinha flutuando em trajetória suave e olhos seguindo ela!
     starAngle += 0.11f;
     int sx = 64 + (int)(46.0f * sinf(starAngle));
     int sy = 44 + (int)(22.0f * sinf(starAngle * 2.0f));
@@ -556,7 +587,6 @@ void renderPetScreen() {
     drawAnimeEye(rx, cy, 34, 42, blinkOpen, curLookX, curLookY, false, false, false, false, false);
     drawMouth(0);
 
-    // Desenha estrelinha brilhante + rastro
     canvas->fillCircle(sx, sy, 3, C_GOLD);
     canvas->drawLine(sx - 6, sy, sx + 6, sy, C_WHITE);
     canvas->drawLine(sx, sy - 6, sx, sy + 6, C_WHITE);
@@ -575,14 +605,11 @@ void renderPetScreen() {
     drawBlush(110, 88);
     drawMouth(2);
 
-    // Notinhas musicais subindo
     int ny = (millis() / 55) % 24;
-    canvas->setTextSize(1);
-    canvas->setTextColor(C_GOLD);
-    canvas->setCursor(16, 44 - ny); canvas->print("d");
-    canvas->setTextColor(C_PINK);
-    canvas->setCursor(105, 48 - ((ny + 12) % 24)); canvas->print("d");
-    // Desenho simples de nota musical
+    canvas->fillCircle(20, 44 - ny, 2, C_GOLD);
+    canvas->drawLine(22, 44 - ny, 22, 36 - ny, C_GOLD);
+    canvas->fillCircle(104, 48 - ((ny + 12) % 24), 2, C_PINK);
+    canvas->drawLine(106, 48 - ((ny + 12) % 24), 106, 40 - ((ny + 12) % 24), C_PINK);
     canvas->fillCircle(64, 32 - ny / 2, 3, C_LOCAL);
     canvas->drawLine(67, 32 - ny / 2, 67, 22 - ny / 2, C_LOCAL);
     canvas->drawLine(67, 22 - ny / 2, 72, 24 - ny / 2, C_LOCAL);
@@ -600,7 +627,6 @@ void renderPetScreen() {
     return;
   }
 
-  // Estados com olhos abertos completos: NORMAL, SHY, SURPRISED, HUNGRY, ANGRY
   bool isTeary     = (currentMood == MOOD_HUNGRY);
   bool isAngry     = (currentMood == MOOD_ANGRY);
   bool isSurprised = (currentMood == MOOD_SURPRISED);
@@ -620,7 +646,6 @@ void renderPetScreen() {
     canvas->print("!");
   } else if (isAngry) {
     drawMouth(3);
-    // Símbolo anime de raivinha no canto
     canvas->drawLine(108, 24, 113, 29, C_HEART);
     canvas->drawLine(118, 24, 113, 29, C_HEART);
     canvas->drawLine(108, 34, 113, 29, C_HEART);
@@ -649,7 +674,6 @@ void renderWallpaperScreen() {
     if (f && f.size() == 32768) {
       f.read((uint8_t*)canvas->getBuffer(), 32768);
       f.close();
-      // Coração discreto no cantinho pra não tampar o rosto de vocês
       drawMiniHeart(117, 118, C_HEART);
       pushCanvas();
       return;
@@ -657,7 +681,6 @@ void renderWallpaperScreen() {
     if (f) f.close();
   }
 
-  // Tela padrão fofa enquanto ainda não subiu a foto
   canvas->fillScreen(C_BG);
   drawHeart(64, 46, 13, C_HEART);
   canvas->setTextSize(1);
@@ -701,13 +724,18 @@ void renderClockScreen() {
   canvas->fillScreen(C_BG);
   EyePalette pal = PALETTES[pet.eyeColor];
 
-  // Borda superior decorativa
-  canvas->fillRoundRect(10, 8, 108, 22, 8, 0x18E3);
+  // Topo discreto: nome à esquerda + bateria e % à direita
   canvas->setTextSize(1);
   canvas->setTextColor(pal.glowCol);
-  int nw = pet.name.length() * 6;
-  canvas->setCursor(max(14, (128 - nw) / 2), 15);
-  canvas->print(pet.name);
+  canvas->setCursor(6, 5);
+  canvas->print(pet.name.substring(0, 8));
+
+  int bp = (int)battPct;
+  String bTxt = String(bp) + "%";
+  canvas->setTextColor(C_GRAY);
+  canvas->setCursor(100 - bTxt.length() * 6, 5);
+  canvas->print(bTxt);
+  drawBatteryIcon(103, 4, bp);
 
   struct tm ti;
   if (ntpConfigured && getLocalTime(&ti, 0) && ti.tm_year > 120) {
@@ -717,44 +745,43 @@ void renderClockScreen() {
 
     canvas->setTextSize(3);
     canvas->setTextColor(C_WHITE);
-    canvas->setCursor(19, 40);
+    canvas->setCursor(19, 34);
     canvas->print(hBuf);
 
     canvas->setTextSize(1);
     canvas->setTextColor(C_GRAY);
-    canvas->setCursor(34, 68);
+    canvas->setCursor(34, 64);
     canvas->print(dBuf);
   } else {
     canvas->setTextSize(2);
     canvas->setTextColor(C_GRAY);
-    canvas->setCursor(22, 44);
+    canvas->setCursor(22, 38);
     canvas->print("--:--");
     canvas->setTextSize(1);
-    canvas->setCursor(16, 68);
+    canvas->setCursor(16, 64);
     canvas->print("Conecte no Wi-Fi");
   }
 
-  // Cartão de Dias Juntos
-  canvas->fillRoundRect(8, 86, 112, 34, 10, 0x2084);
-  canvas->drawRoundRect(8, 86, 112, 34, 10, C_PINK);
+  canvas->fillRoundRect(8, 84, 112, 36, 10, 0x2084);
+  canvas->drawRoundRect(8, 84, 112, 36, 10, C_PINK);
 
   int days = calcDaysTogether();
-  drawMiniHeart(16, 99, C_HEART);
-  drawMiniHeart(105, 99, C_HEART);
+  drawMiniHeart(16, 98, C_HEART);
+  drawMiniHeart(105, 98, C_HEART);
 
   canvas->setTextSize(1);
   if (days >= 0) {
     String txt = String(days) + " dias";
     canvas->setTextColor(C_WHITE);
-    canvas->setCursor((128 - txt.length() * 6) / 2, 93);
+    canvas->setCursor((128 - (int)txt.length() * 6) / 2, 92);
     canvas->print(txt);
     canvas->setTextColor(C_PINK);
-    canvas->setCursor(46, 106);
+    canvas->setCursor(46, 105);
     canvas->print("juntos");
   } else {
     canvas->setTextColor(C_PINK);
-    canvas->setCursor(26, 94); canvas->print("Defina a data");
-    canvas->setCursor(34, 106); canvas->print("no portal!");
+    canvas->setCursor(26, 93); canvas->print("Defina a data");
+    canvas->setCursor(34, 105); canvas->print("no portal!");
   }
 
   pushCanvas();
@@ -782,13 +809,11 @@ void updateAndRenderGame() {
     canvas->setTextSize(2);
     canvas->setTextColor(C_PINK);
     canvas->setCursor(16, 26); canvas->print("FIM JOGO");
-
     canvas->setTextSize(1);
     canvas->setTextColor(C_WHITE);
     canvas->setCursor(26, 56); canvas->print("Pontos: "); canvas->print(gameScore);
     canvas->setTextColor(C_GOLD);
     canvas->setCursor(26, 70); canvas->print("Recorde: "); canvas->print(pet.highScore);
-
     canvas->setTextColor(C_GRAY);
     canvas->setCursor(12, 94); canvas->print("K1/K2: Jogar de novo");
     canvas->setCursor(26, 108); canvas->print("BOOT: Voltar");
@@ -796,11 +821,9 @@ void updateAndRenderGame() {
     return;
   }
 
-  // Movimento suave segurando K1 (esq) ou K2 (dir)
   if (digitalRead(BTN_K1) == LOW) playerX = max(16.0f, playerX - 4.2f);
   if (digitalRead(BTN_K2) == LOW) playerX = min(112.0f, playerX + 4.2f);
 
-  // HUD do jogo
   canvas->setTextSize(1);
   canvas->setTextColor(C_WHITE);
   canvas->setCursor(4, 3);
@@ -809,11 +832,8 @@ void updateAndRenderGame() {
     drawMiniHeart(96 + i * 10, 3, C_HEART);
   }
 
-  // Atualiza corações caindo
   for (int i = 0; i < 4; i++) {
     gameItems[i].y += gameItems[i].speed;
-
-    // Checa colisão com o pegador
     if (gameItems[i].y >= 108 && gameItems[i].y <= 118 &&
         fabs(gameItems[i].x - playerX) < 16) {
       gameScore += gameItems[i].isGold ? 3 : 1;
@@ -832,15 +852,12 @@ void updateAndRenderGame() {
         savePetStats();
       }
     }
-
     drawMiniHeart((int)gameItems[i].x - 3, (int)gameItems[i].y, gameItems[i].isGold ? C_GOLD : C_PINK);
   }
 
-  // Pegador do jogador
   EyePalette pal = PALETTES[pet.eyeColor];
   canvas->fillRoundRect((int)playerX - 14, 114, 28, 7, 3, pal.mainCol);
   canvas->drawRoundRect((int)playerX - 14, 114, 28, 7, 3, C_WHITE);
-
   pushCanvas();
 }
 
@@ -920,7 +937,6 @@ void handleWifiAndMqtt() {
     return;
   }
 
-  // Sem Wi-Fi: verifica se terminou escaneamento assíncrono
   if (wifiScanning) {
     int n = WiFi.scanComplete();
     if (n >= 0) {
@@ -941,27 +957,25 @@ void handleWifiAndMqtt() {
         WiFi.begin(wifiSsid[matchedSlot].c_str(), wifiPass[matchedSlot].c_str());
         wifiConnectUntil = now + 12000;
       } else {
-        // Nenhuma casa salva por perto: fixa canal 1 pro ESP-NOW
         esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
       }
     }
     return;
   }
 
-  // A cada 45s tenta encontrar uma das 3 redes salvas
   bool hasAnyWifi = (wifiSsid[0].length() > 0 || wifiSsid[1].length() > 0 || wifiSsid[2].length() > 0);
   if (hasAnyWifi && now > wifiConnectUntil && (now - lastWifiCheck > 45000 || lastWifiCheck == 0)) {
     lastWifiCheck = now;
     wifiScanning = true;
-    WiFi.scanNetworks(true); // Assíncrono (não trava a tela!)
+    WiFi.scanNetworks(true);
   }
 }
 
-// ===================== PORTAL WEB (MULTI-WIFI + FOTO + COR + OTA) =====================
+// ===================== PORTAL WEB (WIFI + FOTO + TELA/BATERIA + OTA) =====================
 const char HTML_PORTAL[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Chaveiro Anime</title>
+<title>Chaveiro Anime v2.1</title>
 <style>
   body{font-family:-apple-system,sans-serif;background:#0e0e14;color:#f4f4f8;padding:16px;max-width:440px;margin:auto}
   h2{text-align:center;color:#ff85c0;margin-bottom:14px}
@@ -977,16 +991,44 @@ const char HTML_PORTAL[] PROGMEM = R"rawliteral(
   canvas{display:block;margin:10px auto;border-radius:10px;border:2px solid #ff66b2;background:#000}
   .msg{font-size:13px;color:#4ade80;margin-top:6px;text-align:center}
 </style></head><body>
-  <h2>Chaveiro Pet Anime</h2>
+  <h2>Chaveiro Pet Anime v2.1</h2>
 
   <div class="card">
-    <h3>1. Redes Wi-Fi (ate 3 casas)</h3>
+    <h3>1. Tela e Bateria</h3>
+    <form id="fPwr">
+      <label>Apagar tela apos</label>
+      <select id="sleepSec">
+        <option value="30">30 segundos</option>
+        <option value="60">1 minuto (padrao)</option>
+        <option value="120">2 minutos</option>
+        <option value="300">5 minutos</option>
+      </select>
+      <label>Pino do Backlight (se continuar claro no escuro, teste outro)</label>
+      <select id="blPin">
+        <option value="1">IO1 (Padrao)</option>
+        <option value="6">IO6</option>
+        <option value="7">IO7</option>
+        <option value="-1">Somente LCD Sleep</option>
+      </select>
+      <label>Modo do indicador de bateria</label>
+      <select id="battMode">
+        <option value="0">Estimativa inteligente (300 mAh)</option>
+        <option value="1">Sensor real no IO1 (requer 2 resistores 100k)</option>
+      </select>
+      <button type="submit" class="btn2">Salvar Tela e Bateria</button>
+    </form>
+    <button type="button" class="btnOk" id="btnFull">Recarreguei a bateria (marcar 100%)</button>
+    <div class="msg" id="mPwr"></div>
+  </div>
+
+  <div class="card">
+    <h3>2. Redes Wi-Fi (ate 3 casas)</h3>
     <form id="fWifi">
-      <label>Casa 1 (ex: Minha Casa - 2.4 GHz)</label>
+      <label>Casa 1 (2.4 GHz)</label>
       <div class="row"><input id="s0" placeholder="Nome Wi-Fi 1"><input id="p0" type="password" placeholder="Senha (vazio mantem)"></div>
-      <label>Casa 2 (ex: Casa Dela - 2.4 GHz)</label>
+      <label>Casa 2 (2.4 GHz)</label>
       <div class="row"><input id="s1" placeholder="Nome Wi-Fi 2"><input id="p1" type="password" placeholder="Senha (vazio mantem)"></div>
-      <label>Rede 3 (ex: Roteador Celular)</label>
+      <label>Rede 3 (ex: Celular)</label>
       <div class="row"><input id="s2" placeholder="Nome Wi-Fi 3"><input id="p2" type="password" placeholder="Senha (vazio mantem)"></div>
       <button type="submit" class="btn2">Salvar Redes Wi-Fi</button>
       <div class="msg" id="mWifi"></div>
@@ -994,7 +1036,7 @@ const char HTML_PORTAL[] PROGMEM = R"rawliteral(
   </div>
 
   <div class="card">
-    <h3>2. Papel de Parede (Foto do Casal)</h3>
+    <h3>3. Papel de Parede (Foto do Casal)</h3>
     <input type="file" id="wpFile" accept="image/*">
     <canvas id="pv" width="128" height="128"></canvas>
     <button type="button" id="btnWp">Enviar Foto pro Chaveiro</button>
@@ -1002,7 +1044,7 @@ const char HTML_PORTAL[] PROGMEM = R"rawliteral(
   </div>
 
   <div class="card">
-    <h3>3. Personalizar Bichinho e Casal</h3>
+    <h3>4. Personalizar Bichinho e Casal</h3>
     <form id="fCust">
       <label>Nome do Bichinho</label>
       <input id="pname" maxlength="14" placeholder="Mochi">
@@ -1015,7 +1057,7 @@ const char HTML_PORTAL[] PROGMEM = R"rawliteral(
         <option value="4">Esmeralda</option>
         <option value="5">Azul Ceu</option>
       </select>
-      <label>Inicio do Namoro (Contador de Dias)</label>
+      <label>Inicio do Namoro</label>
       <input id="sdate" type="date">
       <button type="submit">Salvar Personalizacao</button>
       <div class="msg" id="mCust"></div>
@@ -1023,7 +1065,7 @@ const char HTML_PORTAL[] PROGMEM = R"rawliteral(
   </div>
 
   <div class="card">
-    <h3>4. Atualizar Firmware (OTA .bin)</h3>
+    <h3>5. Atualizar Firmware (OTA .bin)</h3>
     <form method="POST" action="/update" enctype="multipart/form-data">
       <input type="file" name="firmware" accept=".bin" required>
       <button type="submit" class="btn2">Enviar Novo .bin</button>
@@ -1037,7 +1079,21 @@ let wpBuf = null;
 fetch('/api/info').then(r=>r.json()).then(d=>{
   s0.value=d.s0||''; s1.value=d.s1||''; s2.value=d.s2||'';
   pname.value=d.name||'Mochi'; ecol.value=d.color||1; sdate.value=d.sdate||'';
+  sleepSec.value=d.sleep||60; blPin.value=d.blpin; battMode.value=d.bmode||0;
+  mPwr.textContent = 'Bateria atual: ' + d.batt + '%';
 });
+
+fPwr.onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new URLSearchParams({sleep:sleepSec.value,blpin:blPin.value,bmode:battMode.value});
+  const r = await fetch('/savepwr',{method:'POST',body:fd});
+  mPwr.textContent = await r.text();
+};
+
+btnFull.onclick = async () => {
+  const r = await fetch('/battfull',{method:'POST'});
+  mPwr.textContent = await r.text();
+};
 
 fWifi.onsubmit = async (e) => {
   e.preventDefault();
@@ -1088,7 +1144,7 @@ btnWp.onclick = async () => {
 
 void startOtaPortal() {
   otaMode = true;
-  setBacklight(220);
+  wakeScreen();
   mqtt.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP);
@@ -1121,9 +1177,31 @@ void startOtaPortal() {
     j += "\"s2\":\"" + wifiSsid[2] + "\",";
     j += "\"name\":\"" + pet.name + "\",";
     j += "\"color\":" + String(pet.eyeColor) + ",";
-    j += "\"sdate\":\"" + pet.startDate + "\"";
+    j += "\"sdate\":\"" + pet.startDate + "\",";
+    j += "\"sleep\":" + String(pet.sleepSec) + ",";
+    j += "\"blpin\":" + String(pet.blPin) + ",";
+    j += "\"bmode\":" + String(pet.battMode) + ",";
+    j += "\"batt\":" + String((int)battPct);
     j += "}";
     server.send(200, "application/json", j);
+  });
+
+  server.on("/savepwr", HTTP_POST, []() {
+    pet.sleepSec = constrain(server.arg("sleep").toInt(), 20, 600);
+    pet.blPin    = server.arg("blpin").toInt();
+    pet.battMode = constrain(server.arg("bmode").toInt(), 0, 1);
+    prefs.begin("pet_v2", false);
+    prefs.putInt("sleep", pet.sleepSec);
+    prefs.putInt("blpin", pet.blPin);
+    prefs.putInt("bmode", pet.battMode);
+    prefs.end();
+    server.send(200, "text/plain", "Salvo! Clique em Concluir para aplicar.");
+  });
+
+  server.on("/battfull", HTTP_POST, []() {
+    battPct = 100.0f;
+    saveBatteryEst();
+    server.send(200, "text/plain", "Bateria marcada como 100%!");
   });
 
   server.on("/savewifi", HTTP_POST, []() {
@@ -1148,11 +1226,10 @@ void startOtaPortal() {
   });
 
   server.on("/savecustom", HTTP_POST, []() {
-    pet.name      = server.arg("name");
+    pet.name = server.arg("name");
     if (pet.name.length() == 0) pet.name = "Mochi";
     pet.eyeColor  = constrain(server.arg("color").toInt(), 0, 5);
     pet.startDate = server.arg("sdate");
-
     prefs.begin("pet_v2", false);
     prefs.putString("name", pet.name);
     prefs.putInt("color", pet.eyeColor);
@@ -1214,10 +1291,15 @@ void handleButtons() {
   bool k2 = (digitalRead(BTN_K2) == LOW);
   bool bt = (digitalRead(BTN_BOOT) == LOW);
 
-  // Se a tela estava apagada, o primeiro toque só acorda
+  if (ignoreUntilRelease) {
+    if (!k1 && !k2 && !bt) ignoreUntilRelease = false;
+    return;
+  }
+
+  // Primeiro toque com a tela apagada apenas acorda sem disparar ação
   if (screenSleeping && (k1 || k2 || bt)) {
     wakeScreen();
-    delay(250);
+    ignoreUntilRelease = true;
     return;
   }
 
@@ -1252,7 +1334,6 @@ void handleButtons() {
     k2LongFired = false;
     k2Start     = millis();
   } else if (k2 && k2DownPrev && !k2LongFired && currentScreen != SCR_GAME && (millis() - k2Start > 1100)) {
-    // Segurar K2 troca de tela
     k2LongFired = true;
     wakeScreen();
     currentScreen = (ScreenMode)((currentScreen + 1) % 4);
@@ -1281,7 +1362,6 @@ void handleButtons() {
     btLongFired = false;
     btStart     = millis();
   } else if (bt && btDownPrev && !btLongFired && currentScreen == SCR_PET && (millis() - btStart > 1300)) {
-    // Segurar BOOT faz brincadeira / graça na hora
     btLongFired = true;
     wakeScreen();
     int r = random(0, 3);
@@ -1308,13 +1388,20 @@ void setup() {
   pinMode(BTN_K1, INPUT_PULLUP);
   pinMode(BTN_K2, INPUT_PULLUP);
   pinMode(BTN_BOOT, INPUT_PULLUP);
-  pinMode(TFT_BL, OUTPUT);
-  analogWrite(TFT_BL, 220);
 
   LittleFS.begin(true);
+  loadSettings();
+
+  int bl = getEffectiveBlPin();
+  if (bl >= 0) {
+    pinMode(bl, OUTPUT);
+    analogWrite(bl, 220);
+  }
+  if (pet.battMode == 1) {
+    pinMode(1, INPUT);
+  }
 
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  // Limpa memória inteira do controlador ST7735 p/ remover borda clara
   tft.initR(INITR_BLACKTAB);
   tft.setSPISpeed(27000000);
   tft.fillScreen(C_BG);
@@ -1323,7 +1410,6 @@ void setup() {
   tft.fillScreen(C_BG);
 
   canvas = new GFXcanvas16(128, 128);
-  loadSettings();
 
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
@@ -1333,6 +1419,8 @@ void setup() {
 
   lastInteract = millis();
   lastAutoPlay = millis();
+  lastBattTick = millis();
+  lastBattSave = millis();
 }
 
 void loop() {
@@ -1343,10 +1431,11 @@ void loop() {
 
   unsigned long now = millis();
 
-  // 1. Mantém Multi-Wi-Fi + MQTT sem travar a tela
+  // 1. Mantém Multi-Wi-Fi, MQTT e controle de bateria
   handleWifiAndMqtt();
+  updateBattery();
 
-  // 2. Checa se chegou coração/recado (ESP-NOW ou MQTT)
+  // 2. Checa se chegou coração/recado (acorda a tela automaticamente)
   if (pendingLoveRx) {
     pendingLoveRx = false;
     wakeScreen();
@@ -1370,21 +1459,21 @@ void loop() {
     savePetStats();
   }
 
-  // 5. Economia de bateria (apaga tela após 3 min sem mexer)
+  // 5. Economia de bateria e desligamento real da tela
+  unsigned long sleepMs = (unsigned long)pet.sleepSec * 1000UL;
+  unsigned long dimMs   = sleepMs / 2;
+
   if (currentScreen != SCR_GAME) {
-    if (now - lastInteract > 180000UL) {
-      if (!screenSleeping) {
-        screenSleeping = true;
-        setBacklight(0);
-      }
+    if (now - lastInteract > sleepMs) {
+      enterScreenSleep();
       delay(40);
       return;
-    } else if (currentScreen == SCR_PET && now - lastInteract > 45000UL) {
-      setBacklight(55); // Brilho suave dormindo
+    } else if (now - lastInteract > dimMs) {
+      setBacklight(55);
     }
   }
 
-  // 6. Atualização de quadros (~25 FPS suaves)
+  // 6. Atualização de quadros (~25 FPS)
   if (now - lastFrame < 40) return;
   lastFrame = now;
 
@@ -1405,7 +1494,7 @@ void loop() {
 
   // ---- Lógica de humor e vida própria do Pet ----
   if (now > moodUntil) {
-    if (now - lastInteract > 45000UL) {
+    if (now - lastInteract > dimMs) {
       currentMood = MOOD_SLEEP;
     } else if (pet.fome < 15) {
       currentMood = MOOD_ANGRY;
@@ -1413,7 +1502,6 @@ void loop() {
       currentMood = MOOD_HUNGRY;
     } else {
       currentMood = MOOD_NORMAL;
-      // Brincadeira autônoma a cada ~35 segundos quando bem cuidado
       if (now - lastAutoPlay > 35000UL) {
         lastAutoPlay = now;
         int act = random(0, 3);
@@ -1424,7 +1512,7 @@ void loop() {
     }
   }
 
-  // Piscada suave (animação frame a frame)
+  // Piscada suave
   if (blinkDir == 0 && now - lastBlink > nextBlinkDelay) {
     blinkDir = -1;
   } else if (blinkDir == -1) {
@@ -1440,7 +1528,7 @@ void loop() {
     }
   }
 
-  // Olhar aleatório suave quando normal/fome
+  // Olhar aleatório suave
   if ((currentMood == MOOD_NORMAL || currentMood == MOOD_HUNGRY) && now - lastLook > 3200) {
     lastLook = now;
     tgtLookX = (float)random(-9, 10);
