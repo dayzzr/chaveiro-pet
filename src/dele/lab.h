@@ -1416,17 +1416,26 @@ static void labFillNetFromRec(LabNet& x, const wifi_ap_record_t& r) {
 }
 
 static int labRunRawWifiScan() {
-  wifi_scan_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  cfg.show_hidden = true;
-  cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
   esp_wifi_scan_stop();
-  if (esp_wifi_scan_start(&cfg, true) != ESP_OK) return 0;
-  uint16_t num = 0;
-  if (esp_wifi_scan_get_ap_num(&num) != ESP_OK || num == 0) return 0;
-  if (num > 20) num = 20;
-  if (esp_wifi_scan_get_ap_records(&num, labScanBuf) != ESP_OK) return 0;
-  return (int)num;
+  WiFi.scanDelete();
+  int n = WiFi.scanNetworks(false, true);
+  if (n < 0) {
+    delay(200);
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    n = WiFi.scanNetworks(false, true);
+  }
+  if (n <= 0) {
+    WiFi.scanDelete();
+    return 0;
+  }
+  int cnt = 0;
+  for (int i = 0; i < n && cnt < 20; i++) {
+    const wifi_ap_record_t* rec = reinterpret_cast<const wifi_ap_record_t*>(WiFi.getScanInfoByIndex(i));
+    if (rec) labScanBuf[cnt++] = *rec;
+  }
+  WiFi.scanDelete();
+  return cnt;
 }
 
 static void labScanWifi() {
@@ -1596,7 +1605,7 @@ static void labEnter() {
   labPrevMqtt = mqtt.connected();
   if (WiFi.status() == WL_CONNECTED) { labPrevSsid = WiFi.SSID(); labPrevIp = WiFi.localIP().toString(); }
   else { labPrevSsid = ""; labPrevIp = ""; }
-  wifiScanning = false; WiFi.scanDelete();
+  wifiScanning = false; esp_wifi_scan_stop(); WiFi.scanDelete();
   if (mqtt.connected()) mqtt.disconnect();
   WiFi.disconnect();
   WiFi.mode(WIFI_STA);
