@@ -169,7 +169,10 @@ static void labBleBeacon() {
   NimBLEDevice::init(labBleName.c_str());
   NimBLEDevice::setPower(LV[lv]);
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setName(labBleName.c_str());
+  NimBLEAdvertisementData advData;
+  advData.setFlags(0x06);
+  advData.setName(labBleName.c_str());
+  adv->setAdvertisementData(advData);
   adv->start();
   labBleMark(3);
   labWaitRelease();
@@ -208,7 +211,10 @@ static void labBleMail() {
   NimBLEDevice::init(labBleName.c_str());
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setName(full.c_str());
+  NimBLEAdvertisementData advData;
+  advData.setFlags(0x06);
+  advData.setName(full.c_str());
+  adv->setAdvertisementData(advData);
   adv->start();
   labBleMark(3);
   labWaitRelease();
@@ -333,6 +339,12 @@ static int labEditTarget = 0, labEditIdx = 0, labEditMax = 20;
 static String labEditBuf;
 static uint32_t labRepAt = 0;
 
+// Declaracoes antecipadas usadas pelo editor
+static void labApApply();
+static void labLaunchBle(uint8_t tool);
+static void labHandle(uint32_t t);
+static void labDraw();
+
 static void labEditStart(int target) {
   labEditTarget = target; labEditIdx = 0;
   if (target == 0) { labEditBuf = labApName; labEditMax = 20; }
@@ -366,8 +378,6 @@ static void labEditPress() {
     labView = (labEditTarget == 0) ? LV_AP : LV_MENU;
   }
 }
-static void labHandle(uint32_t t);                    // forward decl (definida mais abaixo)
-static void labDraw();                                // forward decl
 
 static void labChatFriendFlow() {
   int connected = 0;
@@ -399,8 +409,8 @@ static void labBleChat() {
   rx->setCallbacks(new LabChatRxCB());
   svc->start();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setName(labBleName.c_str());
   adv->addServiceUUID(LAB_NUS_SVC);
+  adv->setScanResponse(true);
   adv->start();
   labBleMark(3);
   labWaitRelease();
@@ -414,8 +424,13 @@ static void labBleChat() {
     if (labB.e1) sel = (sel + 1) % LAB_CHAT_N;
     if (labB.e2) {
       const char* m = LAB_CHAT_MSGS[sel];
-      if (labChatTx && labChatConn > 0) { labChatTx->notify((const uint8_t*)m, strlen(m)); labChatPush("> ", m); }
-      else labChatPush("! ", "ninguem conectado");
+      if (labChatTx && labChatConn > 0) {
+        labChatTx->setValue((const uint8_t*)m, strlen(m));
+        labChatTx->notify();
+        labChatPush("> ", m);
+      } else {
+        labChatPush("! ", "ninguem conectado");
+      }
     }
     while (labChatTail != labChatHead) {
       labChatPush("< ", labChatIn[labChatTail]);
@@ -702,9 +717,12 @@ static void labBleDuel() {
 
   auto sendMyData = [&]() {
     uint8_t buf[6] = {LAB_DUEL_M0, LAB_DUEL_M1, (uint8_t)(myId & 0xFF), (uint8_t)(myId >> 8),
-                       (uint8_t)(myScore & 0xFF), (uint8_t)(myScore >> 8)};
+                      (uint8_t)(myScore & 0xFF), (uint8_t)(myScore >> 8)};
+    NimBLEAdvertisementData advData;
+    advData.setFlags(0x06);
+    advData.setManufacturerData(std::string((char*)buf, 6));
     adv->stop();
-    adv->setManufacturerData(std::string((char*)buf, 6));
+    adv->setAdvertisementData(advData);
     adv->start();
   };
   sendMyData();
@@ -790,8 +808,6 @@ static void labShowFail() {
   uint32_t t0 = millis();
   while (millis() - t0 < 7000 && digitalRead(BTN_BOOT) == HIGH) delay(20);
 }
-
-static void labLaunchBle(uint8_t tool);   // forward decl (definida apos o menu, usada acima)
 
 // Chamar no setup(), depois de criar canvas/prevFrame e ANTES de ligar Wi-Fi.
 static void labBootCheck() {
