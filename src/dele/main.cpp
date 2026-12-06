@@ -1731,6 +1731,8 @@ void setup() {
   canvas = new GFXcanvas16(128, 128);
   prevFrame = (uint16_t*)calloc(128 * 128, sizeof(uint16_t));   // se falhar, cai no envio completo
 
+  labBootCheck();   // modo BLE separado (se pedido pelo menu LAB) - nao retorna nesse caso
+
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
   setupEspNow();
